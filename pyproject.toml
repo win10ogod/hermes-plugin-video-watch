@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-plugin-video-watch"
+version = "1.0.0"
+description = "Adaptive screen observations and silent video previews for Hermes"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+images = ["Pillow>=10"]
+screen = ["mss>=9", "Pillow>=10"]
+
+[tool.setuptools]
+packages = ["video_watch"]
+package-dir = { video_watch = "." }
+
+[tool.setuptools.package-data]
+video_watch = ["plugin.yaml", "adaptive_sampler_native.c"]

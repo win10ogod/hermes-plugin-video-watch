@@ -1,0 +1,38 @@
+manifest_version: 1
+name: video-watch
+kind: standalone
+version: "1.0.0"
+requires_hermes: ">=1.0.4"
+license: MIT
+author: Video Watch contributors
+description: Adaptive desktop observations and silent URL and file video previews.
+provides_tools: [watch_video]
+provides_hooks: [on_session_finalize, on_session_reset, on_session_delete]
+provides_middleware: [llm_request]
+config_schema:
+  capture_backend:
+    type: string
+    default: "auto"
+    enum: [auto, kiseki, cua, mss, pillow, native]
+    description: Screen capture interface.
+  default_profile:
+    type: string
+    default: "default"
+    enum: [default, fps, honkai3]
+    description: Layout for adaptive screen sampling.
+  max_recent_tool_images:
+    type: integer
+    default: 12
+    description: Number of newest tool images retained per model request. Zero disables pruning.
+  use_native_accelerator:
+    type: boolean
+    default: true
+    description: Compile and use the optional C99 kernels.
+  rois:
+    type: object
+    default: {}
+    description: Per-channel rect, weight and threshold overrides.
+  masks:
+    type: list
+    default: []
+    description: Additional normalized rectangles or bitmap masks.
