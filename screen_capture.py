@@ -4,10 +4,14 @@ import base64
 import importlib.util
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import weakref
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +24,7 @@ else:
 
 BACKENDS = ("kiseki", "cua", "mss", "pillow", "native")
 CUA = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
+_MCP_TIMEOUT = 10
 COPY_SCREEN = """$ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -78,7 +83,7 @@ class Capture:
 
 def _read_state(raw, path):
     try:
-        state = json.loads(raw or b"{}")
+        state = raw if isinstance(raw, dict) else json.loads(raw or b"{}")
     except ValueError:
         state = {}
     for name in ("result", "structuredContent", "structured_content"):
@@ -94,6 +99,99 @@ def _read_state(raw, path):
     return state
 
 
+class _CuaMCP:
+    """One stdio connection with a single outstanding request per capture session."""
+
+    def __init__(self, binary):
+        self.replies = queue.Queue()
+        self.request_id = 0
+        proc = subprocess.Popen(
+            [binary, "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.stdin = proc.stdin
+        # Neither the reader nor the finalizer may keep the client alive.
+        reader = threading.Thread(target=self._read, args=(proc.stdout, self.replies), daemon=True)
+        self.close = weakref.finalize(self, self._stop, proc, reader)
+        try:
+            reader.start()
+            self.request(
+                "initialize",
+                dict(
+                    protocolVersion="2024-11-05",
+                    capabilities={},
+                    clientInfo=dict(name="hermes-plugin-video-watch", version="1.0.0"),
+                ),
+            )
+            self._send(method="notifications/initialized")
+        except BaseException:
+            self.close()
+            raise
+
+    @staticmethod
+    def _read(stdout, replies):
+        try:
+            with stdout:
+                for line in stdout:
+                    message = json.loads(line)
+                    if not isinstance(message, dict):
+                        break
+                    if "id" in message and "method" not in message:
+                        replies.put(message)
+        except (OSError, ValueError):
+            pass
+        finally:
+            replies.put(None)
+
+    @staticmethod
+    def _stop(proc, reader):
+        # Give the server a chance to shut down on EOF before forcing it to exit.
+        with suppress(OSError):
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if reader.ident is not None:
+            reader.join(timeout=1)
+        else:
+            proc.stdout.close()
+
+    def _send(self, **message):
+        self.stdin.write((json.dumps(dict(jsonrpc="2.0", **message)) + "\n").encode("utf-8"))
+        self.stdin.flush()
+
+    def request(self, method, params):
+        self.request_id += 1
+        deadline = time.monotonic() + _MCP_TIMEOUT
+        self._send(id=self.request_id, method=method, params=params)
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                reply = self.replies.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if reply is None:
+                raise RuntimeError("CuaDriver MCP stream ended")
+            if reply["id"] != self.request_id:
+                continue
+            result = reply.get("result")
+            if "error" in reply or not isinstance(result, dict) or result.get("isError"):
+                detail = str(reply.get("error", result)).lower()
+                if "connection refused" in detail or ("daemon" in detail and "not running" in detail):
+                    raise ConnectionRefusedError("CuaDriver daemon unavailable")
+                raise RuntimeError(f"CuaDriver MCP {method} failed")
+            return result
+        raise TimeoutError("CuaDriver MCP request timed out")
+
+
 class CaptureSession:
     def __init__(self, backend="auto"):
         if backend not in ("auto", *BACKENDS):
@@ -105,11 +203,41 @@ class CaptureSession:
         self.woke = False
         self.native_index = None
         self.closed = False
+        self._mcp = None
+        self._mcp_disabled = os.environ.get("VIDEO_WATCH_DISABLE_MCP") == "1"
+
+    def _stop_mcp(self):
+        if self._mcp is not None:
+            self._mcp.close()
+            self._mcp = None
+        self._mcp_disabled = True
 
     def close(self):
         self.closed = True
+        self._stop_mcp()
         self.active = None
         self.failed.clear()
+
+    def _wake_driver(self):
+        if self.woke or sys.platform != "darwin":
+            return False
+        self.woke = True
+        checked(["open", "-g", "-a", "CuaDriver"], timeout=5)
+        return True
+
+    def _mcp_state(self, driver, arguments, path):
+        if self._mcp is None:
+            self._mcp = _CuaMCP(driver)
+        params = dict(name="get_desktop_state", arguments=arguments)
+        try:
+            result = self._mcp.request("tools/call", params)
+        except ConnectionRefusedError:
+            # The macOS proxy can remain connected while its daemon is down.
+            if not self._wake_driver():
+                raise
+            path.unlink(missing_ok=True)
+            result = self._mcp.request("tools/call", params)
+        return _read_state(result, path)
 
     def _driver(self, backend, path):
         if backend == "kiseki":
@@ -139,19 +267,25 @@ class CaptureSession:
                     self.skip_direct = True
                     path.unlink(missing_ok=True)
             args = [binary, "background", "cua", "call"]
+            driver = cua_binary() if not self._mcp_disabled else None
         else:
-            binary = cua_binary()
-            if not binary:
+            driver = cua_binary()
+            if not driver:
                 raise RuntimeError("cua-driver not found")
-            args = [binary, "call"]
-        cmd = [*args, "get_desktop_state", json.dumps({"screenshot_out_file": str(path)})]
+            args = [driver, "call"]
+        arguments = {"screenshot_out_file": str(path)}
+        if driver and not self._mcp_disabled:
+            try:
+                return self._mcp_state(driver, arguments, path)
+            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                self._stop_mcp()
+                path.unlink(missing_ok=True)
+        cmd = [*args, "get_desktop_state", json.dumps(arguments)]
         try:
             raw = checked(cmd, timeout=10)
         except (RuntimeError, OSError):
-            if backend != "cua" or sys.platform != "darwin" or self.woke:
+            if not driver or not self._wake_driver():
                 raise
-            self.woke = True
-            checked(["open", "-g", "-a", "CuaDriver"], timeout=5)
             raw = checked(cmd, timeout=10)
         return _read_state(raw, path)
 

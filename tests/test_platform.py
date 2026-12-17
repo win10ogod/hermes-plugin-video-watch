@@ -109,6 +109,7 @@ class Screens(unittest.TestCase):
 
         with (
             patch("screen_capture.executable", return_value="kiseki"),
+            patch("screen_capture.cua_binary", return_value=None),
             patch("screen_capture.checked", side_effect=call) as mock,
             patch("screen_capture.decode", return_value=RGB(bytes(6), 2, 1)),
         ):
@@ -121,6 +122,7 @@ class Screens(unittest.TestCase):
         for system in ("win32", "linux", "darwin"):
             with (
                 patch.object(sys, "platform", system),
+                patch.dict(os.environ, VIDEO_WATCH_DISABLE_MCP="1"),
                 patch("screen_capture.cua_binary", return_value="cua-driver"),
                 patch(
                     "screen_capture.checked",

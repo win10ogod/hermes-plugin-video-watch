@@ -1,11 +1,15 @@
 import copy
+import gc
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -13,7 +17,7 @@ from unittest.mock import MagicMock, patch
 import frame_window
 import grid_overlay as grid
 import video_watch as video
-from screen_capture import Capture
+from screen_capture import Capture, CaptureSession
 
 HAS_RENDER = bool(grid.Image or shutil.which("ffmpeg"))
 
@@ -60,6 +64,160 @@ class Window(unittest.TestCase):
         self.assertTrue(s.closed)
         self.assertIsNot(package.get_session_sampler("A"), s)
         package.close_session("A")
+
+
+class Driver(unittest.TestCase):
+    # Exercise real pipes, EOF and process reaping without capturing a desktop.
+    SERVER = """
+import json, sys, time
+from pathlib import Path
+
+log, mode = sys.argv[1:]
+for line in sys.stdin:
+    with open(log, "a", encoding="utf-8") as out:
+        out.write(line)
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    reply = dict(jsonrpc="2.0", id=msg["id"])
+    if msg["method"] == "initialize":
+        if mode == "unsupported":
+            reply["error"] = dict(code=-32601, message="Unknown method")
+        else:
+            reply["result"] = dict(protocolVersion="2024-11-05", capabilities={})
+    elif mode == "asleep" and msg["id"] == 2:
+        reply["error"] = dict(code=-32000, message="Daemon is not running")
+    else:
+        if mode == "stall" and msg["id"] == 3:
+            time.sleep(3)
+        print(json.dumps(dict(jsonrpc="2.0", method="notifications/message")))
+        path = Path(msg["params"]["arguments"]["screenshot_out_file"])
+        path.write_bytes(bytes([msg["id"]]) * 3)
+        reply["result"] = dict(structuredContent=dict(screen_width=800, scale_factor=2),
+                               isError=mode == "error")
+    print(json.dumps(reply))
+"""
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.log = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "requests.jsonl"
+        self.mode = "ok"
+        popen = subprocess.Popen
+
+        def launch(cmd, **opts):
+            self.assertEqual(cmd, ["cua-driver", "mcp"])
+            args = [sys.executable, "-u", "-c", self.SERVER, self.log, self.mode]
+            self.proc = popen(args, **opts)
+            return self.proc
+
+        use = stack.enter_context
+        use(patch.dict(os.environ, VIDEO_WATCH_DISABLE_MCP="0"))
+        use(patch("screen_capture.cua_binary", return_value="cua-driver"))
+        use(patch("screen_capture.executable", return_value="kiseki"))
+        use(patch("screen_capture.decode", lambda path: grid.RGB(path.read_bytes(), 1, 1)))
+        self.launch = use(patch("screen_capture.subprocess.Popen", side_effect=launch))
+        self.cli = use(
+            patch("screen_capture.checked", return_value=b'{"screenshot_png_b64":"AAAA"}')
+        )
+
+    def test_persistent_mcp(self):
+        session = CaptureSession("cua")
+        self.addCleanup(session.close)
+        self.launch.assert_not_called()
+        first, second = session.grab(), session.grab()
+        self.assertNotEqual(first.frame, second.frame)
+        self.assertEqual(first.metadata["screen_width"], 800)
+        self.assertEqual(second.metadata["scale_factor"], 2)
+        self.cli.assert_not_called()
+        self.launch.assert_called_once()
+        self.assertIsNone(self.proc.poll())
+        session.close()
+        self.assertEqual(self.proc.returncode, 0)
+        self.assertTrue(self.proc.stdin.closed and self.proc.stdout.closed)
+        init, ready, *calls = map(json.loads, self.log.read_text(encoding="utf-8").splitlines())
+        self.assertEqual(init["method"], "initialize")
+        self.assertEqual(init["params"]["protocolVersion"], "2024-11-05")
+        self.assertEqual(ready, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len({init["id"], calls[0]["id"], calls[1]["id"]}), 3)
+        for call in calls:
+            self.assertEqual(call["method"], "tools/call")
+            self.assertEqual(call["params"]["name"], "get_desktop_state")
+            self.assertEqual(set(call["params"]["arguments"]), {"screenshot_out_file"})
+
+    def test_mcp_handshake_fallback(self):
+        self.mode = "unsupported"
+        session = CaptureSession("cua")
+        self.addCleanup(session.close)
+        for _ in range(2):
+            session.grab()
+            self.assertIsNotNone(self.proc.returncode)
+            cmd = self.cli.call_args.args[0]
+            self.assertEqual(cmd[:3], ["cua-driver", "call", "get_desktop_state"])
+            self.assertEqual(set(json.loads(cmd[3])), {"screenshot_out_file"})
+        self.launch.assert_called_once()
+        self.assertEqual(self.cli.call_count, 2)
+
+    def test_mcp_mac_wake_reuses_connection(self):
+        self.mode = "asleep"
+        session = CaptureSession("cua")
+        self.addCleanup(session.close)
+        with patch.object(sys, "platform", "darwin"):
+            self.assertEqual(session.grab().metadata["scale_factor"], 2)
+            self.assertEqual(session.grab().metadata["scale_factor"], 2)
+        self.cli.assert_called_once_with(["open", "-g", "-a", "CuaDriver"], timeout=5)
+        self.launch.assert_called_once()
+
+    def test_kiseki_direct_skips_mcp(self):
+        session = CaptureSession("kiseki")
+        self.addCleanup(session.close)
+        session.grab()
+        self.launch.assert_not_called()
+        self.assertEqual(self.cli.call_args.args[0][1], "screenshot")
+
+    def test_mcp_kiseki_and_implicit_cleanup(self):
+        # A successful command with no screenshot also selects the CUA fallback.
+        self.cli.return_value = b"{}"
+        session = CaptureSession("kiseki")
+        session.grab()
+        session.grab()
+        self.cli.assert_called_once()
+        self.assertEqual(self.cli.call_args.args[0][1], "screenshot")
+        self.launch.assert_called_once()
+        del session
+        gc.collect()
+        self.assertEqual(self.proc.returncode, 0)
+
+    def test_mcp_tool_error_discards_partial_file(self):
+        self.mode = "error"
+        self.cli.side_effect = [RuntimeError("permission denied"), self.cli.return_value]
+        session = CaptureSession("kiseki")
+        self.addCleanup(session.close)
+        self.assertEqual(session.grab().frame.data, bytes(3))
+        self.assertIsNotNone(self.proc.returncode)
+        self.assertEqual(
+            self.cli.call_args.args[0][:-1],
+            ["kiseki", "background", "cua", "call", "get_desktop_state"],
+        )
+
+    def test_mcp_timeout(self):
+        self.mode = "stall"
+        session = CaptureSession("cua")
+        self.addCleanup(session.close)
+        session.grab()
+        with patch("screen_capture._MCP_TIMEOUT", 0.1):
+            self.assertEqual(session.grab().frame.data, bytes(3))
+        self.cli.assert_called_once()
+        self.assertIsNotNone(self.proc.returncode)
+
+    def test_mcp_disabled(self):
+        with patch.dict(os.environ, VIDEO_WATCH_DISABLE_MCP="1"):
+            session = CaptureSession("cua")
+            self.addCleanup(session.close)
+            session.grab()
+        self.launch.assert_not_called()
+        self.cli.assert_called_once()
 
 
 class Watch(unittest.TestCase):
@@ -147,6 +305,26 @@ class Watch(unittest.TestCase):
         self.assertTrue(data.startswith(b"\xff\xd8"))
         self.assertEqual(grid.extract_luma(rgb), bytes([100]) * 192 * 108)
         self.assertEqual(grid.decode(data).height, 108)
+
+    @unittest.skipUnless(grid.Image, "Pillow required")
+    def test_cached_grid(self):
+        grid._grid_overlay.cache_clear()
+        self.addCleanup(grid._grid_overlay.cache_clear)
+        frame = grid.RGB(bytes([100]) * 800 * 450 * 3, 800, 450)
+        images = []
+        for stamp in (None, 0, 1.2, None):
+            jpeg = grid.render(frame, 400, stamp, True, (40, 20))
+            with grid.Image.open(BytesIO(jpeg)) as image:
+                image.load()
+                self.assertEqual(image.format, "JPEG")
+                self.assertEqual(image.size, (400, 225))
+            images.append(jpeg)
+        self.assertEqual(images[0], images[-1])
+        self.assertNotEqual(images[0], images[1])
+        self.assertNotEqual(images[1], images[2])
+        info = grid._grid_overlay.cache_info()
+        self.assertEqual((info.hits, info.misses, info.maxsize), (3, 1, 8))
+        self.assertNotEqual(images[0], grid.render(frame, 400, None, True, (0, 0)))
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
     def test_no_pillow(self):

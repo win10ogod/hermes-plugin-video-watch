@@ -23,7 +23,9 @@ Python 3.10+ and the standard library suffice for the engine. Install optional p
 | Linux | Use a graphical session. Native capture tries grim, scrot, ImageMagick import and FFmpeg x11grab. Wayland support depends on the compositor and permissions. | cc, gcc or clang, so |
 | Windows | Use an interactive desktop. Pillow ImageGrab, MSS or PowerShell CopyFromScreen can capture it. | MSVC Developer shell, clang or MinGW gcc, dll |
 
-Auto detection tries Kiseki, Cua Driver, MSS, Pillow and native capture in order. The [Cua Driver desktop API](https://cua.ai/docs/cua-driver/reference/mcp-tools/apps-windows-and-screen) needs permission for a full desktop snapshot. A denied or unsupported Kiseki screenshot switches to its background CUA command for that session. Doctor **takes and discards a live screenshot** and reports tool paths, STT configuration, backend geometry, build/load time and sample timings.
+Auto detection tries Kiseki, Cua Driver, MSS, Pillow and native capture in order. The [Cua Driver desktop API](https://cua.ai/docs/cua-driver/reference/mcp-tools/apps-windows-and-screen) needs permission for a full desktop snapshot. Doctor **takes and discards a live screenshot** and reports tool paths, STT configuration, backend geometry, build/load time and sample timings.
+
+The CUA backend reuses one `cua-driver mcp` process per capture session. Kiseki also tries this when its direct screenshot is denied or unsupported. If MCP is unavailable or fails, the session uses `cua-driver call` or `kiseki background cua call` for subsequent captures. Set `VIDEO_WATCH_DISABLE_MCP=1` to skip MCP.
 
 ## Watch examples
 

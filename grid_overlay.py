@@ -3,6 +3,7 @@
 import os
 import tempfile
 from dataclasses import dataclass
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 
@@ -126,9 +127,9 @@ def font_path():
     return next((str(path) for path in choices if path.is_file()), None)
 
 
-def _overlays(frame, scale, stamp, grid, origin):
+def _overlays(width, height, scale, stamp, grid, origin):
     if grid:
-        for axis, limit in enumerate((frame.width, frame.height)):
+        for axis, limit in enumerate((width, height)):
             start = origin[axis]
             for n in range((-start) % 100, limit, 100):
                 label = n + start
@@ -143,36 +144,50 @@ def _overlays(frame, scale, stamp, grid, origin):
                         str(label),
                     )
     if stamp is not None:
-        yield ("label", 6, max(0, round(frame.height * scale) - 27), f"+{stamp:.1f}s")
+        yield ("label", 6, max(0, round(height * scale) - 27), f"+{stamp:.1f}s")
+
+
+def _draw(img, decorations):
+    w, h = img.size
+    draw = ImageDraw.Draw(img, "RGBA")
+    path = font_path()
+    try:
+        font = ImageFont.truetype(path, 14) if path else ImageFont.load_default()
+    except OSError:
+        font = ImageFont.load_default()
+    for kind, a, b, c in decorations:
+        if kind == "line":
+            draw.line((b, 0, b, h) if a == 0 else (0, b, w, b), (30, 225, 245, 175 if c else 85))
+        else:
+            draw.rectangle((a, b, a + draw.textlength(c, font=font) + 6, b + 20), (6, 16, 26, 205))
+            draw.text((a + 3, b + 1), c, font=font, fill="white")
+
+
+@lru_cache(maxsize=8)
+def _grid_overlay(w, h, width, height, origin):
+    """Shared read-only layer. Coordinates refer to the unscaled screenshot."""
+    overlay = Image.new("RGBA", (w, h))
+    scale = max(w, h) / max(width, height)
+    _draw(overlay, _overlays(width, height, scale, None, True, origin))
+    return overlay
 
 
 def render(frame, max_dim=1024, stamp=None, grid=False, origin=(0, 0)):
     scale = min(1, max_dim / max(frame.width, frame.height))
     w, h = [max(1, round(n * scale)) for n in (frame.width, frame.height)]
-    decorations = list(_overlays(frame, scale, stamp, grid, origin))
     if Image:
         img = frame.pillow()
         if img.size != (w, h):
             img = img.resize((w, h), Image.Resampling.LANCZOS)
-        draw = ImageDraw.Draw(img, "RGBA")
-        path = font_path()
-        try:
-            font = ImageFont.truetype(path, 14) if path else ImageFont.load_default()
-        except OSError:
-            font = ImageFont.load_default()
-        for kind, a, b, c in decorations:
-            if kind == "line":
-                draw.line(
-                    (b, 0, b, h) if a == 0 else (0, b, w, b), (30, 225, 245, 175 if c else 85)
-                )
-            else:
-                draw.rectangle(
-                    (a, b, a + draw.textlength(c, font=font) + 6, b + 20), (6, 16, 26, 205)
-                )
-                draw.text((a + 3, b + 1), c, font=font, fill="white")
+        if grid:
+            overlay = _grid_overlay(w, h, frame.width, frame.height, tuple(origin))
+            img.paste(overlay, (0, 0), overlay)
+        if stamp is not None:
+            _draw(img, _overlays(frame.width, frame.height, scale, stamp, False, origin))
         output = BytesIO()
         img.save(output, "JPEG", quality=86)
         return output.getvalue()
+    decorations = list(_overlays(frame.width, frame.height, scale, stamp, grid, origin))
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / "source.ppm"
         path.write_bytes(f"P6\n{frame.width} {frame.height}\n255\n".encode() + frame.data)
