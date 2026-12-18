@@ -21,24 +21,60 @@ else:
 BOOL = {"type": "boolean"}
 SCHEMA = dict(
     name="watch_video",
-    description="Inspect a desktop over time or silently sample a video URL or file. Times in seconds. Screen duration up to 60 seconds.",
+    description=(
+        "Prefer watch_video over repeated screenshots for continuous desktop observation "
+        '(source="screen", adaptive=true, duration_sec up to 60 seconds). '
+        "Follow a video or tutorial as it plays, wait for an ad to end, monitor animations, "
+        "or watch live gameplay. Pass url or path to silently sample frames and read "
+        "available subtitles or captions without opening a browser or playing audio. "
+        "Set transcribe=true for background speech transcription."
+    ),
     parameters=dict(
         type="object",
         additionalProperties=False,
         properties={
-            "source": {"type": "string", "enum": ["screen", "url", "file"]},
-            "url": {"type": "string"},
-            "path": {"type": "string"},
-            "frames": {"type": "integer", "minimum": 2, "maximum": 12, "default": 6},
-            "duration_sec": {"type": "number", "minimum": 0.5, "maximum": 600, "default": 6},
+            "source": {
+                "type": "string",
+                "enum": ["screen", "url", "file"],
+                "description": "Inferred from url or path. Defaults to screen.",
+            },
+            "url": {"type": "string", "description": 'HTTP(S) video URL. Implies source="url".'},
+            "path": {"type": "string", "description": 'Local video path. Implies source="file".'},
+            "frames": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 12,
+                "default": 6,
+                "description": "Maximum frames to return. Adaptive sampling may return fewer.",
+            },
+            "duration_sec": {
+                "type": "number",
+                "minimum": 0.5,
+                "maximum": 600,
+                "default": 6,
+                "description": "Seconds to watch, up to 60 for screen or 600 for media.",
+            },
             "start_sec": {"type": "number", "minimum": 0},
             "max_dim": {"type": "integer", "minimum": 512, "maximum": 1568, "default": 1024},
-            "grid": BOOL,
-            "adaptive": dict(BOOL, default=True),
-            "profile": {"type": "string", "enum": list(PRESETS)},
-            "stop_on_idle": BOOL,
-            "stop_on_change": BOOL,
-            "transcribe": BOOL,
+            "grid": dict(BOOL, description="Add a pixel coordinate grid to the last screen frame."),
+            "adaptive": dict(
+                BOOL,
+                default=True,
+                description="Prioritize screen changes. Disable for evenly spaced frames.",
+            ),
+            "profile": {
+                "type": "string",
+                "enum": list(PRESETS),
+                "description": "Choose which screen regions adaptive sampling monitors.",
+            },
+            "stop_on_idle": dict(
+                BOOL, description="Stop after three consecutive screen checks without a change."
+            ),
+            "stop_on_change": dict(BOOL, description="Stop when a screen change is detected."),
+            "transcribe": dict(
+                BOOL,
+                description="Transcribe URL or file audio via Hermes. The provider may be remote.",
+            ),
             "crop": dict(
                 type="object",
                 required=["x", "y", "width", "height"],

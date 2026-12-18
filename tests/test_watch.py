@@ -224,6 +224,20 @@ class Watch(unittest.TestCase):
     def tearDown(self):
         video.close_session("one")
 
+    def test_schema_guidance(self):
+        description = video.SCHEMA["description"]
+        hints = ('source="screen"', "adaptive=true", "screenshots", "captions", "transcribe=true")
+        for hint in hints:
+            self.assertIn(hint, description)
+        properties = video.SCHEMA["parameters"]["properties"]
+        for key in (
+            "source", "url", "path", "frames", "duration_sec", "adaptive", "profile",
+            "grid", "stop_on_change", "stop_on_idle", "transcribe",
+        ):
+            self.assertTrue(properties[key]["description"].strip(), key)
+        self.assertIn('source="url"', properties["url"]["description"])
+        self.assertIn('source="file"', properties["path"]["description"])
+
     def run_screen(self, **opts):
         tick = [0.0]
         frames = opts.pop("pictures", [100])
